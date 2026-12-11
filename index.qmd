@@ -17,21 +17,38 @@ Movement & Spatial Ecology of Australian Shorebirds
 
 
 ```{r nice quick map, echo=FALSE, message=FALSE, warning=FALSE, results='markup', fig.align='center'}
-# ---- Hunter estuary: Pacific Golden Plover GPS home range (heat) + Motus tower use ----
+# ---- Hunter estuary: Pacific Golden Plover GPS home range (AKDE) + Motus tower use ----
 suppressPackageStartupMessages({
   library(dplyr); library(sf); library(terra); library(leaflet)
-  library(adehabitatHR); library(sp); library(htmltools); library(here)
+  library(ctmm); library(htmltools); library(here)
 })
-stopifnot("visit_hours_tide missing: run the 'set-up 1' chunk first" = exists("visit_hours_tide"))
+local({
+  r_file <- knitr::purl(here::here("qmd", "chapter_1", "ch1_10.qmd"),
+                        output = tempfile(fileext = ".R"),
+                        documentation = 0, quiet = TRUE)
+  grDevices::pdf(NULL)                      # discard any plots it draws
+  on.exit(grDevices::dev.off(), add = TRUE)
+  invisible(utils::capture.output(          # discard cat()/print() output (the HTML table)
+    suppressMessages(suppressWarnings(
+      source(r_file, local = FALSE)         # local = FALSE: objects land in the global env
+    ))
+  ))
+})
 
 # ================= 0. Settings =================
 sp_regex   <- "golden|plover|\\bPGP\\b|pluvialis"   # species match for Motus (speciesEN)
 pgp_uuids  <- NULL     # OPTIONAL: c("140000125a", ...) GPS tag UUIDs of Pacific Golden Plovers
 tower_r_m  <- 300                                    # Motus "area of use" radius (m)
 utm_crs    <- 32756                                  # UTM 56S (Hunter estuary)
-ud_h       <- "href"; ud_grid <- 400; ud_max_pct <- 95
+utm_proj   <- "+proj=utm +zone=56 +south +datum=WGS84 +units=m +no_defs"
+ud_max_pct <- 95
 hdop_max   <- 5                                      # drop poor GPS fixes
 map_height <- "680px"
+# AKDE settings
+min_fixes  <- 50       # minimum fixes per bird to fit a movement model
+max_fixes  <- 3000     # evenly thin birds with more fixes (keeps ctmm.select fast)
+ud_res_m   <- 100      # common output grid resolution (m)
+use_cache  <- TRUE     # cache fitted movement models in material/cache/
 
 # ================= 1. GPS: unzip + read =================
 mat_dir <- here::here("material")
@@ -58,7 +75,7 @@ read_gps <- function(f) {
 }
 
 gps <- bind_rows(lapply(gps_files, read_gps)) %>%
-  filter(is.finite(lon), is.finite(lat),
+  filter(is.finite(lon), is.finite(lat), !is.na(time),
          between(lon, 151.4, 152.1), between(lat, -33.1, -32.6),
          is.na(hdop) | (hdop > 0 & hdop <= hdop_max)) %>%
   distinct(id, time, lon, lat, .keep_all = TRUE)
@@ -66,7 +83,7 @@ gps <- bind_rows(lapply(gps_files, read_gps)) %>%
 gps_pgp <- if (!is.null(pgp_uuids)) filter(gps, id %in% pgp_uuids) else gps
 if (is.null(pgp_uuids)) message("pgp_uuids not set: using ALL GPS tags (", n_distinct(gps$id), " individuals).")
 
-# ================= 2. GPS: diel + tide state, then kernel UDs =================
+# ================= 2. GPS: diel + tide state, then AKDE =================
 # 2a. diel (sun altitude)
 gps_pgp$diel <- NA_character_
 if (requireNamespace("suncalc", quietly = TRUE)) {
@@ -102,30 +119,87 @@ gps_pgp$tide <- if (!is.null(tide_fun)) tide_fun(gps_pgp$time) else NA_character
 if (is.null(tide_fun)) message("No usable `tide_data`: GPS tide layers skipped.")
 gps_pgp$cat <- ifelse(is.na(gps_pgp$diel) | is.na(gps_pgp$tide), NA, paste(gps_pgp$diel, gps_pgp$tide, sep = "_"))
 
-# 2c. kernel UD (adehabitatHR) -> terra raster (% use, clipped to 95% UD)
-ud_raster <- function(df) {
-  if (nrow(df) < 10) return(NULL)
-  p    <- st_as_sf(df, coords = c("lon", "lat"), crs = 4326) %>% st_transform(utm_crs)
-  xy   <- st_coordinates(p)
-  spdf <- sp::SpatialPointsDataFrame(
-    sp::SpatialPoints(xy, proj4string = sp::CRS(paste0("+init=epsg:", utm_crs))),
-    data = data.frame(id = rep("PGP", nrow(xy))))
-  ud   <- adehabitatHR::kernelUD(spdf["id"], h = ud_h, grid = ud_grid, extent = 0.3)
-  vol  <- adehabitatHR::getvolumeUD(ud)[[1]]
-  g    <- as.data.frame(sp::coordinates(vol)); g$z <- vol@data$n
-  r    <- 100 - terra::rast(g, type = "xyz", crs = paste0("EPSG:", utm_crs))
-  r[r < (100 - ud_max_pct)] <- NA
-  terra::project(r, "EPSG:4326")
+# 2c. AKDE (ctmm): one movement model per bird, then a population surface (equal weight per bird)
+fit_bird <- function(d) {
+  d <- d[order(d$time), ]
+  if (nrow(d) < min_fixes) { message("Bird ", d$id[1], ": only ", nrow(d), " fixes, skipped."); return(NULL) }
+  if (nrow(d) > max_fixes) d <- d[unique(round(seq(1, nrow(d), length.out = max_fixes))), ]
+  tryCatch({
+    tdf <- data.frame(individual.local.identifier = d$id[1],
+                      timestamp     = format(d$time, "%Y-%m-%d %H:%M:%S"),
+                      location.long = d$lon, location.lat = d$lat)
+    tel <- suppressMessages(suppressWarnings(
+      ctmm::as.telemetry(tdf, timezone = "UTC", projection = utm_proj, keep = FALSE)))
+    guess <- ctmm::ctmm.guess(tel, interactive = FALSE)
+    fit   <- suppressMessages(suppressWarnings(ctmm::ctmm.select(tel, guess, trace = FALSE)))
+    # AKDE assumes range residency: need a finite position autocorrelation timescale (or IID)
+    if (length(fit$tau) > 0 && !is.finite(fit$tau[1])) {
+      message("Bird ", d$id[1], ": not range-resident (", ctmm::summary(fit)$name, "), skipped.")
+      return(NULL)
+    }
+    list(tel = tel, fit = fit, d = d)
+  }, error = function(e) { message("Bird ", d$id[1], ": model failed (", conditionMessage(e), ")"); NULL })
+}
+
+cache_f <- here::here("material", "cache", "akde_fits.rds")
+dir.create(dirname(cache_f), showWarnings = FALSE, recursive = TRUE)
+fit_cache <- if (use_cache && file.exists(cache_f)) readRDS(cache_f) else list()
+
+birds <- split(gps_pgp, gps_pgp$id)
+birds_fit <- lapply(birds, function(d) {
+  key <- paste(d$id[1], nrow(d), as.numeric(max(d$time)), max_fixes, min_fixes, sep = "|")
+  if (!is.null(fit_cache[[key]])) return(fit_cache[[key]])
+  res <- fit_bird(d)
+  if (!is.null(res)) fit_cache[[key]] <<- res
+  res
+})
+birds_fit <- Filter(Negate(is.null), birds_fit)
+if (use_cache) saveRDS(fit_cache, cache_f)
+message("AKDE: ", length(birds_fit), " of ", length(birds), " birds used (range-resident, >= ", min_fixes, " fixes).")
+
+# common output grid (UTM 56S) covering all fixes
+pts_utm <- st_as_sf(gps_pgp, coords = c("lon", "lat"), crs = 4326) %>% st_transform(utm_crs)
+bb      <- st_bbox(pts_utm)
+tmpl    <- terra::rast(xmin = unname(bb["xmin"]) - 5000, xmax = unname(bb["xmax"]) + 5000,
+                       ymin = unname(bb["ymin"]) - 5000, ymax = unname(bb["ymax"]) + 5000,
+                       resolution = ud_res_m, crs = paste0("EPSG:", utm_crs))
+
+# per-bird AKDE density (PDF, resolution-independent) for a subset of fixes, resampled to the common grid
+bird_pdf <- function(b, keep_times) {
+  tryCatch({
+    tel <- b$tel[as.numeric(b$tel$timestamp) %in% as.numeric(keep_times), ]
+    if (nrow(tel) < 10) return(NULL)
+    ud <- suppressMessages(suppressWarnings(ctmm::akde(tel, b$fit)))
+    r  <- terra::rast(raster::raster(ud, DF = "PDF"))
+    terra::crs(r) <- paste0("EPSG:", utm_crs)
+    r  <- terra::resample(r, tmpl, method = "bilinear")
+    v  <- terra::values(r)[, 1]; v[is.na(v)] <- 0
+    if (sum(v) <= 0) return(NULL)
+    terra::values(r) <- v / sum(v)                       # unit mass per bird => equal weight
+    r
+  }, error = function(e) NULL)
+}
+
+# population surface: mean of per-bird densities -> % volume contours (clipped at ud_max_pct)
+ud_raster <- function(sel) {
+  rs <- Filter(Negate(is.null), lapply(birds_fit, function(b) bird_pdf(b, b$d$time[sel(b$d)])))
+  if (!length(rs)) return(NULL)
+  m <- Reduce(`+`, rs) / length(rs)
+  v <- terra::values(m)[, 1]
+  ord <- order(v, decreasing = TRUE)
+  vol <- numeric(length(v)); vol[ord] <- 100 * cumsum(v[ord]) / sum(v)
+  terra::values(m) <- ifelse(v > 0 & vol <= ud_max_pct, 100 - vol, NA_real_)
+  terra::project(m, "EPSG:4326")
 }
 
 gps_sets <- list(
-  "GPS - all fixes"      = gps_pgp,
-  "GPS - Diurnal only"   = filter(gps_pgp, diel == "Diurnal"),
-  "GPS - Nocturnal only" = filter(gps_pgp, diel == "Nocturnal"),
-  "GPS - High tide only" = filter(gps_pgp, tide == "High"),
-  "GPS - Low tide only"  = filter(gps_pgp, tide == "Low"))
+  "GPS - all fixes"      = function(d) rep(TRUE, nrow(d)),
+  "GPS - Diurnal only"   = function(d) d$diel %in% "Diurnal",
+  "GPS - Nocturnal only" = function(d) d$diel %in% "Nocturnal",
+  "GPS - High tide only" = function(d) d$tide %in% "High",
+  "GPS - Low tide only"  = function(d) d$tide %in% "Low")
 for (ct in c("Diurnal_High", "Diurnal_Low", "Nocturnal_High", "Nocturnal_Low"))
-  gps_sets[[paste("GPS -", ct)]] <- filter(gps_pgp, cat == ct)
+  local({ k <- ct; gps_sets[[paste("GPS -", k)]] <<- function(d) d$cat %in% k })
 gps_layers <- Filter(Negate(is.null), lapply(gps_sets, ud_raster))
 
 # ================= 3. Motus array: receivers + antenna range spec =================
@@ -214,7 +288,7 @@ if (!is.null(antenna_range_spec)) {
 
 # ---- palettes (ONE shared Motus scale across ALL layers, so colours are comparable) ----
 h_max   <- max(vapply(motus_sets, function(d) max(d$hours), numeric(1)))
-pal_mot <- colorNumeric(rev(hcl.colors(256, "Blues 3")), domain = c(0, sqrt(h_max)))
+pal_mot <- colorNumeric(c("#F0FFD6", "#39FF14"), domain = c(0, sqrt(h_max)))
 pal_gps <- colorNumeric(hcl.colors(256, "YlOrRd", rev = TRUE), domain = c(100 - ud_max_pct, 100), na.color = "transparent")
 
 # ================= 4. Front-end JS: foldable boxes + export (JPEG/PDF, 600 dpi) =================
@@ -331,7 +405,7 @@ function(el, x) {
 }
 )---"
 
-# ================= 5. Map builder (same basemaps on both maps) =================
+# ================= 5. Map builder =================
 build_map <- function(base_order, label) {
   topts <- providerTileOptions(maxNativeZoom = 16, maxZoom = 18, crossOrigin = TRUE)
   prov  <- c(Map = "Esri.WorldGrayCanvas", Satellite = "Esri.WorldImagery", `Street (OSM)` = "OpenStreetMap")
@@ -356,7 +430,7 @@ build_map <- function(base_order, label) {
   for (nm in names(motus_sets)) {
     d <- motus_sets[[nm]]
     m <- m %>% addCircles(lng = d$lon, lat = d$lat, radius = tower_r_m,
-                          stroke = TRUE, weight = 1.5, color = "#08306B",
+                          stroke = TRUE, weight = 1.5, color = "#006400",
                           fillColor = pal_mot(sqrt(d$hours)), fillOpacity = 0.6,
                           group = nm, options = pathOptions(pane = "motus"),
                           label = sprintf("%s | %s: %.1f h (%d birds)", d$recvDeployName, nm, d$hours, d$n_birds))
@@ -368,7 +442,7 @@ build_map <- function(base_order, label) {
                      options = layersControlOptions(collapsed = FALSE)) %>%
     hideGroup(setdiff(all_grp, c("Motus - all", "GPS - all fixes"))) %>%
     addLegend("bottomright", pal = pal_gps, values = c(100 - ud_max_pct, 100), className = "info legend lg-gps",
-              title = "GPS home range<br>% use (95% UD)", labFormat = labelFormat(suffix = "%")) %>%
+              title = "GPS home range<br>% use (95% AKDE)", labFormat = labelFormat(suffix = "%")) %>%
     addLegend("bottomleft", pal = pal_mot, values = c(0, sqrt(h_max)), className = "info legend lg-motus",
               title = paste0("Motus time used<br>(", tower_r_m, " m radius)"),
               labFormat = labelFormat(transform = function(x) round(x^2), suffix = " h")) %>%
@@ -380,15 +454,11 @@ build_map <- function(base_order, label) {
   htmlwidgets::onRender(m, sub("__LABEL__", label, ui_js, fixed = TRUE))
 }
 
-m_top <- build_map(c("Satellite", "Map", "Street (OSM)"), "hunter_map_1_satellite")
-m_bot <- build_map(c("Map", "Satellite", "Street (OSM)"), "hunter_map_2_map")
+m_all <- build_map(c("Satellite", "Map", "Street (OSM)"), "hunter_map")
 
-# ================= 6. Display: two rows, one column =================
+# ================= 6. Display: single map =================
 out <- htmltools::browsable(htmltools::tagList(
-  htmltools::tags$div(style = "width:100%; margin-bottom:18px;",
-    htmltools::tags$h5("Map 1 - satellite basemap (switchable)"), m_top),
-  htmltools::tags$div(style = "width:100%;",
-    htmltools::tags$h5("Map 2 - map basemap (switchable)"), m_bot)))
+  htmltools::tags$div(style = "width:100%;", m_all)))
 
 if (interactive() && !isTRUE(getOption("knitr.in.progress"))) {
   f <- tempfile(fileext = ".html")
