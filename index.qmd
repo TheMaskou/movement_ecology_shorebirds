@@ -15,6 +15,393 @@ format:
 Movement & Spatial Ecology of Australian Shorebirds
 :::
 
+
+```{r nice quick map, echo=FALSE, message=FALSE, warning=FALSE, results='markup', fig.align='center'}
+# ---- Hunter estuary: Pacific Golden Plover GPS home range (heat) + Motus tower use ----
+suppressPackageStartupMessages({
+  library(dplyr); library(sf); library(terra); library(leaflet)
+  library(adehabitatHR); library(sp); library(htmltools); library(here)
+})
+stopifnot("visit_hours_tide missing: run the 'set-up 1' chunk first" = exists("visit_hours_tide"))
+
+# ================= 0. Settings =================
+sp_regex   <- "golden|plover|\\bPGP\\b|pluvialis"   # species match for Motus (speciesEN)
+pgp_uuids  <- NULL     # OPTIONAL: c("140000125a", ...) GPS tag UUIDs of Pacific Golden Plovers
+tower_r_m  <- 300                                    # Motus "area of use" radius (m)
+utm_crs    <- 32756                                  # UTM 56S (Hunter estuary)
+ud_h       <- "href"; ud_grid <- 400; ud_max_pct <- 95
+hdop_max   <- 5                                      # drop poor GPS fixes
+map_height <- "680px"
+
+# ================= 1. GPS: unzip + read =================
+mat_dir <- here::here("material")
+zips    <- list.files(mat_dir, pattern = "\\.zip$", full.names = TRUE, ignore.case = TRUE)
+unz_dir <- file.path(tempdir(), "gps_unzipped"); dir.create(unz_dir, showWarnings = FALSE)
+for (z in zips) unzip(z, exdir = file.path(unz_dir, tools::file_path_sans_ext(basename(z))))
+
+gps_files <- unique(c(
+  list.files(unz_dir, pattern = "\\.csv$", recursive = TRUE, full.names = TRUE, ignore.case = TRUE),
+  list.files(mat_dir, pattern = "(GNSS|gps).*\\.csv$", recursive = TRUE, full.names = TRUE, ignore.case = TRUE)))
+stopifnot("No GPS csv files found in material/" = length(gps_files) > 0)
+
+read_gps <- function(f) {
+  x <- tryCatch(as.data.frame(data.table::fread(f, colClasses = list(character = "UUID"),
+                                                 check.names = FALSE)), error = function(e) NULL)
+  if (is.null(x) || !all(c("UUID", "Collecting time", "Longitude", "Latitude") %in% names(x))) return(NULL)
+  tibble(
+    src  = basename(f),
+    id   = as.character(x[["UUID"]]),
+    time = lubridate::ymd_hms(x[["Collecting time"]], tz = "UTC", quiet = TRUE),
+    lon  = suppressWarnings(as.numeric(x[["Longitude"]])),
+    lat  = suppressWarnings(as.numeric(x[["Latitude"]])),
+    hdop = if ("HDOP" %in% names(x)) suppressWarnings(as.numeric(x[["HDOP"]])) else NA_real_)
+}
+
+gps <- bind_rows(lapply(gps_files, read_gps)) %>%
+  filter(is.finite(lon), is.finite(lat),
+         between(lon, 151.4, 152.1), between(lat, -33.1, -32.6),
+         is.na(hdop) | (hdop > 0 & hdop <= hdop_max)) %>%
+  distinct(id, time, lon, lat, .keep_all = TRUE)
+
+gps_pgp <- if (!is.null(pgp_uuids)) filter(gps, id %in% pgp_uuids) else gps
+if (is.null(pgp_uuids)) message("pgp_uuids not set: using ALL GPS tags (", n_distinct(gps$id), " individuals).")
+
+# ================= 2. GPS: diel + tide state, then kernel UDs =================
+# 2a. diel (sun altitude)
+gps_pgp$diel <- NA_character_
+if (requireNamespace("suncalc", quietly = TRUE)) {
+  ok  <- !is.na(gps_pgp$time)
+  alt <- suncalc::getSunlightPosition(data = data.frame(date = gps_pgp$time[ok], lat = gps_pgp$lat[ok], lon = gps_pgp$lon[ok]))$altitude
+  gps_pgp$diel[ok] <- ifelse(alt > 0, "Diurnal", "Nocturnal")
+}
+
+# 2b. tide state from `tide_data` (made by ch1_12). Auto-detects either an explicit High/Low column
+#     or a tide-height column (High = above the median tide level). EDIT here if you define tide differently.
+make_tide_state <- function() {
+  if (!exists("tide_data")) return(NULL)
+  td  <- as.data.frame(tide_data)
+  is_t <- vapply(td, function(v) inherits(v, c("POSIXt", "Date")), logical(1))
+  if (!any(is_t)) return(NULL)
+  tt  <- as.numeric(as.POSIXct(td[[which(is_t)[1]]]))
+  lab <- names(td)[vapply(td, function(v) (is.character(v) || is.factor(v)) &&
+                            any(grepl("high|low", v, ignore.case = TRUE)), logical(1))][1]
+  if (!is.na(lab)) {
+    o <- order(tt); st <- ifelse(grepl("high", as.character(td[[lab]]), ignore.case = TRUE), "High", "Low")[o]
+    message("GPS tide state: from tide_data column '", lab, "' (previous record carried forward).")
+    return(function(t) { i <- findInterval(as.numeric(t), tt[o]); i[i < 1] <- NA; st[i] })
+  }
+  num <- names(td)[vapply(td, is.numeric, logical(1)) & !is_t]
+  hc  <- c(grep("height|level|tide|sea|value", num, ignore.case = TRUE, value = TRUE), num)[1]
+  if (is.na(hc)) return(NULL)
+  y <- td[[hc]]; thr <- median(y, na.rm = TRUE)
+  message("GPS tide state: High = '", hc, "' above its median (", round(thr, 2), "), else Low.")
+  function(t) ifelse(approx(tt, y, xout = as.numeric(t), ties = mean)$y > thr, "High", "Low")
+}
+tide_fun <- make_tide_state()
+gps_pgp$tide <- if (!is.null(tide_fun)) tide_fun(gps_pgp$time) else NA_character_
+if (is.null(tide_fun)) message("No usable `tide_data`: GPS tide layers skipped.")
+gps_pgp$cat <- ifelse(is.na(gps_pgp$diel) | is.na(gps_pgp$tide), NA, paste(gps_pgp$diel, gps_pgp$tide, sep = "_"))
+
+# 2c. kernel UD (adehabitatHR) -> terra raster (% use, clipped to 95% UD)
+ud_raster <- function(df) {
+  if (nrow(df) < 10) return(NULL)
+  p    <- st_as_sf(df, coords = c("lon", "lat"), crs = 4326) %>% st_transform(utm_crs)
+  xy   <- st_coordinates(p)
+  spdf <- sp::SpatialPointsDataFrame(
+    sp::SpatialPoints(xy, proj4string = sp::CRS(paste0("+init=epsg:", utm_crs))),
+    data = data.frame(id = rep("PGP", nrow(xy))))
+  ud   <- adehabitatHR::kernelUD(spdf["id"], h = ud_h, grid = ud_grid, extent = 0.3)
+  vol  <- adehabitatHR::getvolumeUD(ud)[[1]]
+  g    <- as.data.frame(sp::coordinates(vol)); g$z <- vol@data$n
+  r    <- 100 - terra::rast(g, type = "xyz", crs = paste0("EPSG:", utm_crs))
+  r[r < (100 - ud_max_pct)] <- NA
+  terra::project(r, "EPSG:4326")
+}
+
+gps_sets <- list(
+  "GPS - all fixes"      = gps_pgp,
+  "GPS - Diurnal only"   = filter(gps_pgp, diel == "Diurnal"),
+  "GPS - Nocturnal only" = filter(gps_pgp, diel == "Nocturnal"),
+  "GPS - High tide only" = filter(gps_pgp, tide == "High"),
+  "GPS - Low tide only"  = filter(gps_pgp, tide == "Low"))
+for (ct in c("Diurnal_High", "Diurnal_Low", "Nocturnal_High", "Nocturnal_Low"))
+  gps_sets[[paste("GPS -", ct)]] <- filter(gps_pgp, cat == ct)
+gps_layers <- Filter(Negate(is.null), lapply(gps_sets, ud_raster))
+
+# ================= 3. Motus array: receivers + antenna range spec =================
+antenna_tbl <- tibble::tribble(
+  ~site,                   ~install_date, ~port, ~antenna_type,      ~true_bearing, ~lat,     ~lon,
+  "Corrie Island",         "15/10/23",    1,     "monopole",         NA,            -32.6843, 152.1371,
+  "Curlew Point",          "10/09/23",    1,     "monopole",         NA,            -32.8747, 151.7793,
+  "Davies Point",          "17/10/23",    1,     "monopole",         NA,            -32.6906, 151.9698,
+  "Davies Point",          "17/10/23",    2,     "H antenna",        12.2,          -32.6906, 151.9698,
+  "Davies Point",          "17/10/23",    3,     "H antenna",        102.2,         -32.6906, 151.9698,
+  "Fullerton Entrance",    "26/03/23",    1,     "6-element Yagi",   302.2,         -32.8477, 151.8065,
+  "Hexham Swamp",          "10/09/23",    1,     "monopole",         NA,            -32.8467, 151.6811,
+  "Milham\u2019s Pond",    "21/03/23",    1,     "monopole",         NA,            -32.8452, 151.7142,
+  "North Swann Pond",      "19/03/23",    1,     "monopole",         NA,            -32.8602, 151.7193,
+  "Ramsar Road Floodgate", "26/03/26",    2,     "monopole",         NA,            -32.8695, 151.7167,
+  "Swan Bay",              "29/05/26",    1,     "monopole",         NA,            -32.7040, 151.9705,
+  "Swan Bay",              "29/05/26",    2,     "H antenna",        92.2,          -32.7040, 151.9705,
+  "Swan Bay",              "29/05/26",    3,     "H antenna",        282.2,         -32.7040, 151.9705,
+  "Tomago",                "18/10/23",    1,     "monopole",         NA,            -32.8353, 151.7573,
+  "Tomago",                "18/10/23",    2,     "3-element Yagi",   112.2,         -32.8353, 151.7573,
+  "Tomago",                "18/10/23",    3,     "3-element Yagi",   292.2,         -32.8353, 151.7573,
+  "Windeyers",             "13/12/24",    1,     "monopole",         NA,            -32.8531, 151.7436
+) %>% mutate(install_date = lubridate::dmy(install_date))
+
+norm_site <- function(x) gsub("[^a-z0-9]", "", tolower(gsub("\u2019", "'", x)))
+
+recv_xy <- antenna_tbl %>%
+  group_by(site) %>% slice_max(install_date, n = 1, with_ties = FALSE) %>% ungroup() %>%
+  transmute(site, key = norm_site(site), lat, lon)
+antenna_last <- antenna_tbl %>%
+  group_by(site, port) %>% slice_max(install_date, n = 1, with_ties = FALSE) %>% ungroup()
+
+# antenna_range_spec fetched from the maintenance script (qmd/chapter_1/R)
+antenna_range_spec <- tryCatch({
+  f   <- list.files(here::here("qmd", "chapter_1", "R"), pattern = "ch1_4_motus_array_maintenance\\.R$", full.names = TRUE)[1]
+  txt <- readLines(f, warn = FALSE)
+  i0  <- grep("^antenna_range_spec <- tibble::tribble\\(", txt)[1]
+  i1  <- i0 + which(grepl("^\\)\\s*$", txt[(i0 + 1):length(txt)]))[1]
+  eval(parse(text = txt[i0:i1]))
+}, error = function(e) { message("antenna_range_spec not found: range layer skipped (", conditionMessage(e), ")"); NULL })
+
+# ---- Motus (PGP): per-visit rows, with coordinates, diel and tide split out of tideCategory ----
+mv <- visit_hours_tide %>%
+  filter(grepl(sp_regex, speciesEN, ignore.case = TRUE)) %>%
+  mutate(tc = as.character(tideCategory), diel = sub("_.*", "", tc), tide = sub(".*_", "", tc),
+         key = norm_site(recvDeployName))
+
+key_map <- vapply(unique(mv$key), function(k) {            # exact match, then "contains" fallback
+  hit <- recv_xy$key[recv_xy$key == k]
+  if (!length(hit)) hit <- recv_xy$key[vapply(recv_xy$key, function(s) grepl(s, k, fixed = TRUE) || grepl(k, s, fixed = TRUE), logical(1))]
+  if (length(hit)) hit[1] else NA_character_
+}, character(1))
+mv$key <- unname(key_map[mv$key])
+if (anyNA(mv$key)) message("No coordinates for Motus site(s): ", toString(unique(mv$recvDeployName[is.na(mv$key)])))
+mv <- mv %>% filter(!is.na(key)) %>% left_join(select(recv_xy, key, lat, lon), by = "key")
+
+agg_motus <- function(d) d %>% group_by(recvDeployName, lat, lon) %>%
+  summarise(hours = sum(overlap_h, na.rm = TRUE), n_birds = n_distinct(Band.ID), .groups = "drop") %>%
+  filter(hours > 0)
+
+cats <- levels(droplevels(factor(mv$tc, levels = c("Diurnal_High", "Diurnal_Low", "Nocturnal_High", "Nocturnal_Low"))))
+motus_sets <- c(
+  list("Motus - all" = agg_motus(mv)),
+  setNames(lapply(cats, function(ct) agg_motus(filter(mv, tc == ct))), paste("Motus -", cats)),
+  list("Motus - Diurnal only"   = agg_motus(filter(mv, diel == "Diurnal")),
+       "Motus - Nocturnal only" = agg_motus(filter(mv, diel == "Nocturnal")),
+       "Motus - High tide only" = agg_motus(filter(mv, tide == "High")),
+       "Motus - Low tide only"  = agg_motus(filter(mv, tide == "Low"))))
+motus_sets <- Filter(function(d) nrow(d) > 0, motus_sets)
+
+# ---- antenna range footprints (omni circle / directional teardrop lobe) ----
+m2ll <- function(lon, lat, dx, dy) list(lon = lon + dx / (111320 * cos(lat * pi / 180)), lat = lat + dy / 111320)
+lobe_poly <- function(lon, lat, brg, rng, bw, n = 60) {
+  a <- seq(-bw / 2, bw / 2, length.out = n); r <- rng * sqrt(pmax(cos(pi / 2 * a / (bw / 2)), 0))
+  th <- (brg + a) * pi / 180; o <- m2ll(lon, lat, r * sin(th), r * cos(th))
+  data.frame(lon = c(lon, o$lon, lon), lat = c(lat, o$lat, lat))
+}
+range_omni <- range_lobes <- NULL
+if (!is.null(antenna_range_spec)) {
+  ar <- antenna_last %>% inner_join(antenna_range_spec, by = "antenna_type")
+  range_omni  <- ar %>% filter(shape == "omni") %>% distinct(site, lat, lon, range_m)
+  lb <- ar %>% filter(shape == "lobe", !is.na(true_bearing))
+  range_lobes <- lapply(seq_len(nrow(lb)), function(i)
+    lobe_poly(lb$lon[i], lb$lat[i], lb$true_bearing[i], lb$range_m[i], lb$beamwidth_deg[i]))
+}
+
+# ---- palettes (ONE shared Motus scale across ALL layers, so colours are comparable) ----
+h_max   <- max(vapply(motus_sets, function(d) max(d$hours), numeric(1)))
+pal_mot <- colorNumeric(rev(hcl.colors(256, "Blues 3")), domain = c(0, sqrt(h_max)))
+pal_gps <- colorNumeric(hcl.colors(256, "YlOrRd", rev = TRUE), domain = c(100 - ud_max_pct, 100), na.color = "transparent")
+
+# ================= 4. Front-end JS: foldable boxes + export (JPEG/PDF, 600 dpi) =================
+ui_js <- r"---(
+function(el, x) {
+  var map = this, LABEL = "__LABEL__";
+  function loadScript(src) {
+    return new Promise(function(res, rej) {
+      var s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej;
+      document.head.appendChild(s);
+    });
+  }
+  function libs() {
+    if (!window.__mapExportLibs) {
+      window.__mapExportLibs = Promise.all([
+        loadScript('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js'),
+        loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js')
+      ]);
+    }
+    return window.__mapExportLibs;
+  }
+  function doExport(fmt, dpi, statusEl) {
+    statusEl.textContent = 'Rendering ' + dpi + ' dpi ...';
+    var hidden = el.querySelectorAll('.leaflet-top, .leaflet-control-minimap');
+    hidden.forEach(function(h) { h.style.visibility = 'hidden'; });
+    function restore() { hidden.forEach(function(h) { h.style.visibility = ''; }); }
+    libs().then(function() {
+      return html2canvas(el, { useCORS: true, scale: dpi / 96, backgroundColor: '#ffffff', logging: false });
+    }).then(function(canvas) {
+      restore();
+      var name = LABEL + '_' + dpi + 'dpi';
+      if (fmt === 'jpeg') {
+        canvas.toBlob(function(b) {
+          var a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = name + '.jpg';
+          document.body.appendChild(a); a.click(); a.remove(); statusEl.textContent = '';
+        }, 'image/jpeg', 0.95);
+      } else {
+        var J = window.jspdf.jsPDF, wi = canvas.width / dpi, hi = canvas.height / dpi;
+        var pdf = new J({ orientation: wi > hi ? 'landscape' : 'portrait', unit: 'in', format: [wi, hi], compress: true });
+        pdf.addImage(canvas.toDataURL('image/jpeg', 0.95), 'JPEG', 0, 0, wi, hi);
+        pdf.save(name + '.pdf'); statusEl.textContent = '';
+      }
+    }).catch(function(err) {
+      restore(); statusEl.textContent = '';
+      alert('Export failed (' + err + '). Try a lower dpi, or the Map basemap if tiles are blocked.');
+    });
+  }
+  setTimeout(function() {
+    var Exp = L.Control.extend({
+      options: { position: 'topleft' },
+      onAdd: function() {
+        var d = L.DomUtil.create('div', 'leaflet-bar export-ctl');
+        var b = L.DomUtil.create('a', '', d);
+        b.href = '#'; b.title = 'Export map (JPEG / PDF)'; b.innerHTML = '&#128190;';
+        b.style.cssText = 'font-size:16px;line-height:30px;text-align:center;width:30px;height:30px;display:block';
+        var menu = L.DomUtil.create('div', '', d);
+        menu.style.cssText = 'display:none;position:absolute;left:34px;top:0;background:#fff;border:1px solid #888;border-radius:4px;padding:4px;white-space:nowrap;font-size:12px;box-shadow:0 1px 5px rgba(0,0,0,.4)';
+        var status = L.DomUtil.create('div', '', menu); status.style.cssText = 'color:#b00;font-size:11px';
+        [['JPEG - 600 dpi', 'jpeg', 600], ['PDF - 600 dpi', 'pdf', 600],
+         ['JPEG - 150 dpi (quick)', 'jpeg', 150], ['PDF - 150 dpi (quick)', 'pdf', 150]].forEach(function(it) {
+          var r = L.DomUtil.create('div', '', menu); r.textContent = it[0];
+          r.style.cssText = 'cursor:pointer;padding:3px 6px';
+          r.onmouseenter = function() { r.style.background = '#eee'; }; r.onmouseleave = function() { r.style.background = ''; };
+          r.onclick = function(e) { e.preventDefault(); menu.style.display = 'none'; doExport(it[1], it[2], status); };
+        });
+        b.onclick = function(e) { e.preventDefault(); menu.style.display = menu.style.display === 'none' ? 'block' : 'none'; };
+        L.DomEvent.disableClickPropagation(d);
+        return d;
+      }
+    });
+    map.addControl(new Exp());
+
+    var base = el.querySelector('.leaflet-control-layers-base');
+    if (base) {
+      var h = document.createElement('div');
+      h.style.cssText = 'padding:2px 4px 6px 2px;font-weight:bold;font-size:11px;color:#555;text-transform:uppercase;letter-spacing:0.05em';
+      h.textContent = 'Basemap'; base.parentNode.insertBefore(h, base);
+    }
+    var heads = { 'Motus': 'Motus: time used (h)', 'GPS': 'GPS: home range (% use)', 'Antenna': 'Antenna range (spec)' }, seen = {};
+    el.querySelectorAll('.leaflet-control-layers-overlays > label').forEach(function(l) {
+      var k = l.textContent.trim().split(/[ -]/)[0];
+      if (heads[k] && !seen[k]) {
+        seen[k] = 1; var hd = document.createElement('div'); hd.textContent = heads[k];
+        hd.style.cssText = 'font-weight:bold;font-size:11px;color:#555;margin:6px 0 2px;text-transform:uppercase';
+        l.parentNode.insertBefore(hd, l);
+      }
+    });
+    var lc = el.querySelector('.leaflet-control-layers'), list = el.querySelector('.leaflet-control-layers-list');
+    if (lc && list) {
+      list.style.maxHeight = Math.max(150, el.clientHeight - 100) + 'px'; list.style.overflowY = 'auto';
+      var lh = document.createElement('div');
+      lh.style.cssText = 'cursor:pointer;font-weight:bold;padding:4px 8px;user-select:none;background:#fff;border-radius:4px';
+      lh.textContent = '\u25B8 Layers'; list.style.display = 'none';
+      lh.onclick = function() {
+        var open = list.style.display !== 'none'; list.style.display = open ? 'none' : '';
+        lh.textContent = (open ? '\u25B8 ' : '\u25BE ') + 'Layers';
+      };
+      lc.insertBefore(lh, lc.firstChild);
+      L.DomEvent.disableClickPropagation(lc); L.DomEvent.disableScrollPropagation(lc);
+    }
+    el.querySelectorAll('.info.legend').forEach(function(lg) {
+      var title = lg.className.indexOf('lg-gps') > -1 ? 'GPS legend' : (lg.className.indexOf('lg-motus') > -1 ? 'Motus legend' : 'Legend');
+      var body = document.createElement('div'); while (lg.firstChild) body.appendChild(lg.firstChild);
+      var hd = document.createElement('div');
+      hd.style.cssText = 'cursor:pointer;font-weight:bold;user-select:none;margin-bottom:2px';
+      hd.textContent = '\u25BE ' + title; lg.appendChild(hd); lg.appendChild(body);
+      hd.onclick = function() {
+        var open = body.style.display !== 'none'; body.style.display = open ? 'none' : '';
+        hd.textContent = (open ? '\u25B8 ' : '\u25BE ') + title;
+      };
+      L.DomEvent.disableClickPropagation(lg);
+    });
+  }, 100);
+}
+)---"
+
+# ================= 5. Map builder (same basemaps on both maps) =================
+build_map <- function(base_order, label) {
+  topts <- providerTileOptions(maxNativeZoom = 16, maxZoom = 18, crossOrigin = TRUE)
+  prov  <- c(Map = "Esri.WorldGrayCanvas", Satellite = "Esri.WorldImagery", `Street (OSM)` = "OpenStreetMap")
+  m <- leaflet(height = map_height, width = "100%",
+               options = leafletOptions(zoomSnap = 0.25, wheelPxPerZoomLevel = 90)) %>%
+    addMapPane("motus", 420)
+  for (b in base_order)                                   # first = shown on load
+    m <- m %>% addProviderTiles(prov[[b]], group = b,
+                                options = if (b == "Map") topts else providerTileOptions(crossOrigin = TRUE))
+
+  for (nm in names(gps_layers))
+    m <- m %>% addRasterImage(gps_layers[[nm]], colors = pal_gps, opacity = 0.65,
+                              group = nm, project = TRUE, method = "bilinear")
+
+  grp_rng <- "Antenna range (spec)"
+  if (!is.null(range_omni) && nrow(range_omni))
+    m <- m %>% addCircles(data = range_omni, lng = ~lon, lat = ~lat, radius = ~range_m, group = grp_rng,
+                          weight = 1, color = "#1f77b4", fillOpacity = 0.08, label = ~paste(site, "omni range"))
+  for (p in range_lobes)
+    m <- m %>% addPolygons(lng = p$lon, lat = p$lat, group = grp_rng, weight = 1, color = "#1f77b4", fillOpacity = 0.12)
+
+  for (nm in names(motus_sets)) {
+    d <- motus_sets[[nm]]
+    m <- m %>% addCircles(lng = d$lon, lat = d$lat, radius = tower_r_m,
+                          stroke = TRUE, weight = 1.5, color = "#08306B",
+                          fillColor = pal_mot(sqrt(d$hours)), fillOpacity = 0.6,
+                          group = nm, options = pathOptions(pane = "motus"),
+                          label = sprintf("%s | %s: %.1f h (%d birds)", d$recvDeployName, nm, d$hours, d$n_birds))
+  }
+
+  all_grp <- c(names(motus_sets), names(gps_layers), if (!is.null(range_omni)) grp_rng)
+  m <- m %>%
+    addLayersControl(baseGroups = base_order, overlayGroups = all_grp,
+                     options = layersControlOptions(collapsed = FALSE)) %>%
+    hideGroup(setdiff(all_grp, c("Motus - all", "GPS - all fixes"))) %>%
+    addLegend("bottomright", pal = pal_gps, values = c(100 - ud_max_pct, 100), className = "info legend lg-gps",
+              title = "GPS home range<br>% use (95% UD)", labFormat = labelFormat(suffix = "%")) %>%
+    addLegend("bottomleft", pal = pal_mot, values = c(0, sqrt(h_max)), className = "info legend lg-motus",
+              title = paste0("Motus time used<br>(", tower_r_m, " m radius)"),
+              labFormat = labelFormat(transform = function(x) round(x^2), suffix = " h")) %>%
+    fitBounds(min(mv$lon, gps_pgp$lon) - .02, min(mv$lat, gps_pgp$lat) - .02,
+              max(mv$lon, gps_pgp$lon) + .02, max(mv$lat, gps_pgp$lat) + .02) %>%
+    addScaleBar("bottomleft") %>%
+    addMiniMap(toggleDisplay = TRUE, minimized = TRUE, position = "bottomright")
+  if (requireNamespace("leaflet.extras", quietly = TRUE)) m <- leaflet.extras::addFullscreenControl(m)
+  htmlwidgets::onRender(m, sub("__LABEL__", label, ui_js, fixed = TRUE))
+}
+
+m_top <- build_map(c("Satellite", "Map", "Street (OSM)"), "hunter_map_1_satellite")
+m_bot <- build_map(c("Map", "Satellite", "Street (OSM)"), "hunter_map_2_map")
+
+# ================= 6. Display: two rows, one column =================
+out <- htmltools::browsable(htmltools::tagList(
+  htmltools::tags$div(style = "width:100%; margin-bottom:18px;",
+    htmltools::tags$h5("Map 1 - satellite basemap (switchable)"), m_top),
+  htmltools::tags$div(style = "width:100%;",
+    htmltools::tags$h5("Map 2 - map basemap (switchable)"), m_bot)))
+
+if (interactive() && !isTRUE(getOption("knitr.in.progress"))) {
+  f <- tempfile(fileext = ".html")
+  htmltools::save_html(out, f, libdir = file.path(dirname(f), "lib"))
+  utils::browseURL(f)                       # bypasses RStudio's inline-notebook cache
+} else {
+  out
+}
+```
+
+
+
+
 ::: {.title-overlay style="background: linear-gradient(135deg, rgba(15,25,55,0.67), rgba(25,45,85,0.67)); color: white; padding: 3rem 2rem; text-align: center; border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); margin-bottom: 2rem;"}
 This Research Project is conducted within the [**Center for Conservation Science**](https://www.csrg.site/our-group) by Maxime Marini (PhD candidate), Andrea S. Griffin (Associate Professor), Christopher J. Owers (Doctor) and many other [collaborators](https://themaskou.github.io/movement_ecology_shorebirds/qmd/myphd.html).
 
