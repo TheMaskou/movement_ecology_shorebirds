@@ -15,7 +15,6 @@ format:
 Movement & Spatial Ecology of Australian Shorebirds
 :::
 
-
 ```{r nice quick map, echo=FALSE, message=FALSE, warning=FALSE, results='markup', fig.align='center'}
 # ---- Hunter estuary: Pacific Golden Plover GPS home range (AKDE) + Motus tower use ----
 suppressPackageStartupMessages({
@@ -38,12 +37,16 @@ local({
 # ================= 0. Settings =================
 sp_regex   <- "golden|plover|\\bPGP\\b|pluvialis"   # species match for Motus (speciesEN)
 pgp_uuids  <- NULL     # OPTIONAL: c("140000125a", ...) GPS tag UUIDs of Pacific Golden Plovers
-tower_r_m  <- 300                                    # Motus "area of use" radius (m)
+tower_r_m  <- 550                                    # Motus "area of use" radius (m)
 utm_crs    <- 32756                                  # UTM 56S (Hunter estuary)
 utm_proj   <- "+proj=utm +zone=56 +south +datum=WGS84 +units=m +no_defs"
 ud_max_pct <- 95
 hdop_max   <- 5                                      # drop poor GPS fixes
 map_height <- "680px"
+# Branding (logo next to GPS legend; copyright stamp added on JPEG/PDF export)
+logo_file  <- here::here("material", "UoN_CCS-Restricted.jpg")
+logo_h_px  <- 35                                     # logo height on the map (px)
+map_author <- "Maxime Marini - "
 # AKDE settings
 min_fixes  <- 50       # minimum fixes per bird to fit a movement model
 max_fixes  <- 3000     # evenly thin birds with more fixes (keeps ctmm.select fast)
@@ -291,10 +294,16 @@ h_max   <- max(vapply(motus_sets, function(d) max(d$hours), numeric(1)))
 pal_mot <- colorNumeric(c("#F0FFD6", "#39FF14"), domain = c(0, sqrt(h_max)))
 pal_gps <- colorNumeric(hcl.colors(256, "YlOrRd", rev = TRUE), domain = c(100 - ud_max_pct, 100), na.color = "transparent")
 
+# ---- logo as an embedded data URI (self-contained HTML; no CORS taint in html2canvas export) ----
+logo_uri <- if (file.exists(logo_file)) knitr::image_uri(logo_file) else {
+  message("Logo not found: ", logo_file, " (map built without logo)"); ""
+}
+
 # ================= 4. Front-end JS: foldable boxes + export (JPEG/PDF, 600 dpi) =================
 ui_js <- r"---(
-function(el, x) {
+function(el, x, data) {
   var map = this, LABEL = "__LABEL__";
+  var LOGO = (data && data.logo) || '', AUTHOR = (data && data.author) || '', LOGO_H = (data && data.logo_h) || 70;
   function loadScript(src) {
     return new Promise(function(res, rej) {
       var s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej;
@@ -314,7 +323,17 @@ function(el, x) {
     statusEl.textContent = 'Rendering ' + dpi + ' dpi ...';
     var hidden = el.querySelectorAll('.leaflet-top, .leaflet-control-minimap');
     hidden.forEach(function(h) { h.style.visibility = 'hidden'; });
-    function restore() { hidden.forEach(function(h) { h.style.visibility = ''; }); }
+    // copyright stamp with the date of saving, shown only in the exported file
+    var stamp = el.querySelector('.map-copyright');
+    if (stamp) {
+      var today = new Date().toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' });
+      stamp.textContent = '© ' + AUTHOR + ' ' + today;
+      stamp.style.display = 'block';
+    }
+    function restore() {
+      hidden.forEach(function(h) { h.style.visibility = ''; });
+      if (stamp) stamp.style.display = 'none';
+    }
     libs().then(function() {
       return html2canvas(el, { useCORS: true, scale: dpi / 96, backgroundColor: '#ffffff', logging: false });
     }).then(function(canvas) {
@@ -401,6 +420,31 @@ function(el, x) {
       };
       L.DomEvent.disableClickPropagation(lg);
     });
+
+    // ---- logo + (export-only) copyright box, placed just left of the GPS legend ----
+    var brand = document.createElement('div');
+    brand.className = 'map-brand';
+    brand.style.cssText = 'background:#fff;padding:5px 6px;border-radius:5px;box-shadow:0 0 15px rgba(0,0,0,.2);' +
+                          'text-align:center;white-space:nowrap;pointer-events:none';
+    if (LOGO) {
+      var img = document.createElement('img');
+      img.src = LOGO; img.alt = 'logo';
+      img.style.cssText = 'height:' + LOGO_H + 'px;width:auto;display:block;margin:0 auto';
+      brand.appendChild(img);
+    }
+    var cr = document.createElement('div');
+    cr.className = 'map-copyright';
+    cr.style.cssText = 'display:none;font-size:11px;color:#333;margin-top:3px;font-family:Arial,Helvetica,sans-serif';
+    brand.appendChild(cr);
+    var gpsLg = el.querySelector('.info.legend.lg-gps');
+    if (gpsLg) {
+      gpsLg.style.position = 'relative';
+      brand.style.position = 'absolute'; brand.style.right = 'calc(100% + 8px)'; brand.style.bottom = '0';
+      gpsLg.appendChild(brand);              // child of the legend itself, so it stays visible when folded
+    } else {
+      brand.style.position = 'absolute'; brand.style.right = '10px'; brand.style.bottom = '30px'; brand.style.zIndex = 1000;
+      el.appendChild(brand);
+    }
   }, 100);
 }
 )---"
@@ -451,7 +495,8 @@ build_map <- function(base_order, label) {
     addScaleBar("bottomleft") %>%
     addMiniMap(toggleDisplay = TRUE, minimized = TRUE, position = "bottomright")
   if (requireNamespace("leaflet.extras", quietly = TRUE)) m <- leaflet.extras::addFullscreenControl(m)
-  htmlwidgets::onRender(m, sub("__LABEL__", label, ui_js, fixed = TRUE))
+  htmlwidgets::onRender(m, sub("__LABEL__", label, ui_js, fixed = TRUE),
+                        data = list(logo = logo_uri, author = map_author, logo_h = logo_h_px))
 }
 
 m_all <- build_map(c("Satellite", "Map", "Street (OSM)"), "hunter_map")
@@ -469,8 +514,10 @@ if (interactive() && !isTRUE(getOption("knitr.in.progress"))) {
 }
 ```
 
-
-
+[**Pacific Golden Plover (*Pluvialis fulva*) movement and site use within the Hunter Estuary**]{style="color: white;"}
+<br>
+<br>
+<br>
 
 ::: {.title-overlay style="background: linear-gradient(135deg, rgba(15,25,55,0.67), rgba(25,45,85,0.67)); color: white; padding: 3rem 2rem; text-align: center; border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); margin-bottom: 2rem;"}
 This Research Project is conducted within the [**Center for Conservation Science**](https://www.csrg.site/our-group) by Maxime Marini (PhD candidate), Andrea S. Griffin (Associate Professor), Christopher J. Owers (Doctor) and many other [collaborators](https://themaskou.github.io/movement_ecology_shorebirds/qmd/myphd.html).
@@ -516,7 +563,9 @@ View Sampling Records
 
 </summary>
 
-<iframe width="700" height="900" frameborder="0" scrolling="no" src="https://uonstaff.sharepoint.com/sites/StudentGroupPhD-LouiseWilliamsandMatteaTaylor/_layouts/15/Doc.aspx?sourcedoc={a23e66f0-c551-4ba4-acd0-de0d5e83ca42}&action=embedview&wdAllowInteractivity=False&Item='Birds%20used'!A2%3AI54&wdHideGridlines=True&wdDownloadButton=True&wdInConfigurator=True&wdInConfigurator=True"></iframe>
+<iframe width="700" height="900" frameborder="0" scrolling="no" src="https://uonstaff.sharepoint.com/sites/StudentGroupPhD-LouiseWilliamsandMatteaTaylor/_layouts/15/Doc.aspx?sourcedoc={a23e66f0-c551-4ba4-acd0-de0d5e83ca42}&amp;action=embedview&amp;wdAllowInteractivity=False&amp;Item=&#39;Birds%20used&#39;!A2%3AI54&amp;wdHideGridlines=True&amp;wdDownloadButton=True&amp;wdInConfigurator=True&amp;wdInConfigurator=True">
+
+</iframe>
 
 </iframe>
 
@@ -542,8 +591,7 @@ Access Legal Supportive Documents
     -   [Scientific Licence](https://uoneduau-my.sharepoint.com/:b:/r/personal/c3541851_uon_edu_au/_layouts/15/onedrive.aspx?id=%2Fpersonal%2Fc3541851%5Fuon%5Fedu%5Fau%2FDocuments%2FPhD%20public%20drive%2FSL102458%2Epdf&parent=%2Fpersonal%2Fc3541851%5Fuon%5Fedu%5Fau%2FDocuments%2FPhD%20public%20drive&share=cQqeFlbxQOb4QbfqcPTzc2LVEgUC69BZcGpSx33ad62OvJmAjQ)\
     -   [Associate register](https://uoneduau-my.sharepoint.com/:b:/r/personal/c3541851_uon_edu_au/_layouts/15/onedrive.aspx?id=%2Fpersonal%2Fc3541851%5Fuon%5Fedu%5Fau%2FDocuments%2FPhD%20public%20drive%2FSigned%5Fassociate%2Dregister%2Dscientific%5FDCCEEW%5F240117%2Epdf&parent=%2Fpersonal%2Fc3541851%5Fuon%5Fedu%5Fau%2FDocuments%2FPhD%20public%20drive&share=cQp4x%5FTB4XGBTZUnszx7CU5EEgUC38AdmYjypGEkIe4M9uq69g)\
 
-
--   WHS Protocol (Safety) - SRA 77/2019 
+-   WHS Protocol (Safety) - SRA 77/2019
 
     -   [Safety Protocol](https://uonstaff.sharepoint.com/sites/StudentGroupPhD-LouiseWilliamsandMatteaTaylor/Shared%20Documents/Forms/AllItems.aspx?id=%2Fsites%2FStudentGroupPhD%2DLouiseWilliamsandMatteaTaylor%2FShared%20Documents%2FGeneral%2FEthics%2FDocuments%20connected%20to%20SHOREBIRD%20NUMBER%20TRACKING%20table%2FSP%2D24%2D208%5FAPPROVED%2DRESUBMISSION%2DSRA77%2E2019%5F25%2E07%2E2025%2Epdf&parent=%2Fsites%2FStudentGroupPhD%2DLouiseWilliamsandMatteaTaylor%2FShared%20Documents%2FGeneral%2FEthics%2FDocuments%20connected%20to%20SHOREBIRD%20NUMBER%20TRACKING%20table)\
 

@@ -60,6 +60,8 @@ toc-location: left
 
 -   *ORNITELA Ornitrack-2.8 (soon in cinemas...)*
 
+-   [Tag operations list and agenda](https://uoneduau-my.sharepoint.com/:w:/g/personal/c3541851_uon_edu_au/cQraUqWGs_F6Rq22fUedPZnsEgUDE3Wj4KMS1DDF9HCA_ZoSjQ)
+
 ## Miscellaneous
 
 -   [Tide_forecasts_for_Newcastle_NSW](https://www.tide-forecast.com/locations/Newcastle-Australia/tides/latest)
