@@ -409,7 +409,7 @@ function(el, x, data) {
       L.DomEvent.disableClickPropagation(lc); L.DomEvent.disableScrollPropagation(lc);
     }
     el.querySelectorAll('.info.legend').forEach(function(lg) {
-      var title = lg.className.indexOf('lg-gps') > -1 ? 'GPS legend' : (lg.className.indexOf('lg-motus') > -1 ? 'Motus legend' : 'Legend');
+      var title = lg.className.indexOf('lg-gps') > -1 ? 'GPS' : (lg.className.indexOf('lg-motus') > -1 ? 'Motus' : 'Legend');
       var body = document.createElement('div'); while (lg.firstChild) body.appendChild(lg.firstChild);
       var hd = document.createElement('div');
       hd.style.cssText = 'cursor:pointer;font-weight:bold;user-select:none;margin-bottom:2px';
@@ -486,9 +486,9 @@ build_map <- function(base_order, label) {
                      options = layersControlOptions(collapsed = FALSE)) %>%
     hideGroup(setdiff(all_grp, c("Motus - all", "GPS - all fixes"))) %>%
     addLegend("bottomright", pal = pal_gps, values = c(100 - ud_max_pct, 100), className = "info legend lg-gps",
-              title = "GPS home range<br>% use (95% AKDE)", labFormat = labelFormat(suffix = "%")) %>%
+              title = "Space used (95% AKDE)", labFormat = labelFormat(suffix = "%")) %>%
     addLegend("bottomleft", pal = pal_mot, values = c(0, sqrt(h_max)), className = "info legend lg-motus",
-              title = paste0("Motus time used<br>(", tower_r_m, " m radius)"),
+              title = paste0("Time used (h)"),
               labFormat = labelFormat(transform = function(x) round(x^2), suffix = " h")) %>%
     fitBounds(min(mv$lon, gps_pgp$lon) - .02, min(mv$lat, gps_pgp$lat) - .02,
               max(mv$lon, gps_pgp$lon) + .02, max(mv$lat, gps_pgp$lat) + .02) %>%
